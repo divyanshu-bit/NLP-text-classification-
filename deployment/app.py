@@ -2,25 +2,14 @@
 Streamlit demo UI for the E-commerce Product Category Classifier.
 
 Two tabs:
-  1. Classifier  - calls the live FastAPI service on Render, same as before.
-  2. Monitoring  - reads the structured prediction logs written by main.py
-                   and shows basic health stats (volume, confidence,
-                   uncertain rate) over time.
-
-Note on the Monitoring tab: it reads logs/predictions.log from wherever
-main.py is actually running. Locally, that's your own machine. On Render,
-logs are written on Render's server, not here - so this tab only shows
-predictions made by running main.py locally, not ones sent to the live
-Render URL. This is a known, common limitation of simple file-based
-logging on free-tier hosting without a persistent log backend, and is
-worth explaining plainly rather than treating as a bug.
+  1. Classifier  - calls the live FastAPI service on Render.
+  2. Monitoring  - reads structured prediction logs written by local main.py execution.
 
 Run with: streamlit run app.py
 """
 
 import json
 import os
-from collections import Counter
 from datetime import datetime
 
 import pandas as pd
@@ -28,54 +17,107 @@ import requests
 import streamlit as st
 
 API_URL = "https://nlp-text-classification-dble.onrender.com"
-LOG_PATH = os.path.join("logs", "predictions.log")
 
-st.set_page_config(page_title="Product Category Classifier", page_icon="🏷️", layout="centered")
+# Robust path resolution for prediction log file
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+POSSIBLE_LOG_PATHS = [
+    os.path.join(APP_DIR, "logs", "predictions.log"),
+    os.path.join("logs", "predictions.log"),
+    os.path.join("deployment", "logs", "predictions.log"),
+]
+
+def get_log_path():
+    for p in POSSIBLE_LOG_PATHS:
+        if os.path.exists(p):
+            return p
+    return POSSIBLE_LOG_PATHS[0]
+
+LOG_PATH = get_log_path()
+
+# Category Icon Map for consistent branding across tabs
+CATEGORY_ICONS = {
+    "Electronics": "⚡ Electronics",
+    "Clothing & Accessories": "👕 Clothing & Accessories",
+    "Household": "🏠 Household",
+    "Books": "📚 Books",
+    "Uncertain": "⚠️ Uncertain",
+}
+
+st.set_page_config(
+    page_title="Product Category Classifier",
+    page_icon="🏷️",
+    layout="wide",
+)
 
 tab_classifier, tab_monitoring = st.tabs(["🏷️ Classifier", "📊 Monitoring"])
 
 # ===========================================================================
-# TAB 1: Classifier (unchanged from before)
+# SIDEBAR: Quick Examples & Service Status
 # ===========================================================================
-with tab_classifier:
-    st.title("🏷️ E-commerce Product Category Classifier")
-    st.markdown(
-        "Predicts a product's category from its description, using a "
-        "TF-IDF + Linear SVM model. If the model isn't confident enough, "
-        "it flags the item as **Uncertain** instead of forcing a guess — "
-        "avoiding automated mislabeling that could cost sales."
-    )
+with st.sidebar:
+    st.header("🏷️ Sample Inputs")
+    st.caption("Click any example to pre-fill the product description:")
 
-    st.subheader("Try an example")
-    examples = {
-        "Confident — Electronics": "wireless bluetooth headphones with noise cancellation",
-        "Confident — Clothing": "cotton t-shirt slim fit for men",
-        "Confident — Household": "vacuum cleaner stainless steel",
-        "Uncertain — ambiguous title": "money purse save money",
-    }
-
-    cols = st.columns(len(examples))
     if "text_input" not in st.session_state:
         st.session_state.text_input = ""
 
-    for col, (label, text) in zip(cols, examples.items()):
-        if col.button(label):
-            st.session_state.text_input = text
+    st.markdown("### **Confident Examples**")
+    if st.button("⚡ Electronics — Noise Cancelling Headphones", use_container_width=True):
+        st.session_state.text_input = "wireless bluetooth headphones with noise cancellation"
 
-    text = st.text_area(
-        "Product description",
-        value=st.session_state.text_input,
-        height=100,
-        placeholder="e.g. wireless bluetooth headphones with noise cancellation",
+    if st.button("👕 Clothing — Men's Slim Fit T-Shirt", use_container_width=True):
+        st.session_state.text_input = "cotton t-shirt slim fit for men"
+
+    if st.button("🏠 Household — Stainless Steel Vacuum", use_container_width=True):
+        st.session_state.text_input = "vacuum cleaner stainless steel"
+
+    if st.button("📚 Books — Bestselling Novel", use_container_width=True):
+        st.session_state.text_input = "mystery novel paperback bestseller"
+
+    st.markdown("---")
+    st.markdown("### **Ambiguous & Uncertain**")
+    if st.button("💼 Borderline — Leather Wallet", use_container_width=True):
+        st.session_state.text_input = "leather wallet for men"
+
+    if st.button("⚠️ Uncertain — Ambiguous Title", use_container_width=True):
+        st.session_state.text_input = "money purse save money"
+
+    st.markdown("---")
+    st.markdown("### 🌐 API Service Status")
+    st.caption(f"**Endpoint:** `{API_URL}`")
+    st.caption("🟢 Live Render Service (50% confidence threshold applied)")
+
+
+# ===========================================================================
+# TAB 1: Classifier
+# ===========================================================================
+with tab_classifier:
+    st.title("🏷️ Product Category Classifier")
+    st.markdown(
+        "Predicts e-commerce product categories from text titles using a **TF-IDF + Linear SVM** model pipeline. "
+        "Per strict business logic, predictions with **< 50% confidence** are flagged as **Uncertain** to prevent costly automated mislabeling."
     )
 
-    predict_clicked = st.button("Predict category", type="primary")
+    st.divider()
+
+    text = st.text_area(
+        "Product Title / Description",
+        value=st.session_state.text_input,
+        height=110,
+        placeholder="e.g., wireless bluetooth headphones with noise cancellation",
+    )
+
+    col_btn, col_help = st.columns([1, 3])
+    with col_btn:
+        predict_clicked = st.button("⚡ Classify Product", type="primary", use_container_width=True)
+
+    result_container = st.container()
 
     if predict_clicked:
         if not text.strip():
-            st.warning("Please enter a product description.")
+            st.warning("⚠️ Please enter or select a product description first.")
         else:
-            with st.spinner("Contacting model API... (first request after idle time can take up to a minute)"):
+            with st.spinner("Contacting model API... (initial request may take a moment if service was idle)"):
                 try:
                     response = requests.post(
                         f"{API_URL}/predict",
@@ -86,69 +128,88 @@ with tab_classifier:
                     result = response.json()
 
                     predicted = result["predicted_category"]
-                    confidence = result["confidence"]
+                    confidence = float(result["confidence"])
                     is_confident = result["is_confident"]
                     probs = result["all_probabilities"]
 
-                    st.divider()
+                    with result_container:
+                        st.markdown("---")
+                        res_col1, res_col2 = st.columns([1.5, 1])
 
-                    if is_confident:
-                        st.success(f"### Predicted category: **{predicted}**")
-                        st.metric("Confidence", f"{confidence * 100:.1f}%")
-                    else:
-                        st.warning(
-                            f"### ⚠️ Uncertain — no category assigned "
-                            f"(top guess was **{max(probs, key=probs.get)}** at "
-                            f"{confidence * 100:.1f}%, below the 50% threshold)"
-                        )
-                        st.caption(
-                            "Per the business rule: a wrong automated label can cost "
-                            "sales, so low-confidence predictions are flagged for "
-                            "manual review instead of being auto-assigned."
-                        )
+                        with res_col1:
+                            icon_label = CATEGORY_ICONS.get(predicted, f"🏷️ {predicted}")
+                            if is_confident:
+                                st.success(f"### Predicted Category: **{icon_label}**")
+                            else:
+                                top_guess = max(probs, key=probs.get)
+                                top_icon = CATEGORY_ICONS.get(top_guess, top_guess)
+                                st.warning(
+                                    f"### ⚠️ Status: **Uncertain**\n"
+                                    f"Top candidate was **{top_icon}** at **{confidence * 100:.1f}%**, "
+                                    f"which is below the 50.0% confidence threshold."
+                                )
+                                st.caption(
+                                    "🛡️ **Business Protection Rule**: Flagged for human review instead of automated assignment."
+                                )
 
-                    st.subheader("Probability by category")
-                    st.bar_chart(probs)
+                        with res_col2:
+                            with st.container(border=True):
+                                st.metric("Confidence Score", f"{confidence * 100:.1f}%")
+                                # Visual confidence progress bar
+                                st.progress(min(max(confidence, 0.0), 1.0))
+                                if confidence >= 0.8:
+                                    st.caption("🟢 High Model Confidence")
+                                elif confidence >= 0.5:
+                                    st.caption("🟡 Moderate Confidence")
+                                else:
+                                    st.caption("🔴 Low Confidence (< 50%)")
 
-                    with st.expander("Raw API response"):
-                        st.json(result)
+                        st.subheader("Category Probability Breakdown")
+                        # Format bar chart nicely with labeled keys
+                        chart_probs = {CATEGORY_ICONS.get(k, k): v for k, v in probs.items()}
+                        st.bar_chart(chart_probs)
+
+                        with st.expander("🛠️ Advanced: Raw API JSON Response"):
+                            st.json(result)
 
                 except requests.exceptions.Timeout:
                     st.error(
-                        "Request timed out. The API may still be waking up from "
-                        "sleep (free-tier cold start) — please try again in a "
-                        "moment."
+                        "⚠️ Request timed out. The Render service may be waking up from idle state. Please click classify again in a few seconds."
                     )
                 except requests.exceptions.RequestException as e:
-                    st.error(f"Error contacting the API: {e}")
+                    st.error(f"❌ Error communicating with API service: {e}")
+    else:
+        # Initial empty-state guidance
+        if not st.session_state.text_input:
+            with result_container:
+                st.info("👈 **Get started**: Pick a pre-configured sample from the sidebar or enter any product description above and click **Classify Product**.")
 
-    st.divider()
-    st.caption(f"API: {API_URL}")
 
 # ===========================================================================
 # TAB 2: Monitoring
 # ===========================================================================
 with tab_monitoring:
-    st.title("📊 Service Monitoring")
-    st.caption(
-        "Reads the structured prediction logs written by the API "
-        "(`logs/predictions.log`) — shows only predictions made by running "
-        "`main.py` locally, since Render's free tier doesn't persist logs "
-        "back to this machine."
-    )
+    st.title("📊 Model Health & Service Monitoring")
+    
+    header_col1, header_col2 = st.columns([3, 1])
+    with header_col1:
+        st.caption(
+            "Reads prediction telemetry logs (`logs/predictions.log`). "
+            "Note: Displays data from **local API runs (`main.py`)**, as Render free-tier hosting does not persist log files back to local disk."
+        )
+    with header_col2:
+        if st.button("🔄 Refresh Logs", use_container_width=True):
+            st.rerun()
 
-    if not os.path.exists(LOG_PATH):
+    current_log_path = get_log_path()
+    if not os.path.exists(current_log_path):
         st.info(
-            "No log file found yet at `logs/predictions.log`. Run `main.py` "
-            "locally and make a few predictions (through Swagger UI at "
-            "`/docs`, or by pointing this Streamlit app's Classifier tab at "
-            "`http://127.0.0.1:8000` instead of the Render URL) to generate "
-            "some data here."
+            "ℹ️ No prediction logs found at `logs/predictions.log` yet. "
+            "To generate logs, run `main.py` locally and send requests to `http://127.0.0.1:8000`."
         )
     else:
-        # Read and parse every log line
         records = []
-        with open(LOG_PATH, "r") as f:
+        with open(current_log_path, "r") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -156,44 +217,124 @@ with tab_monitoring:
                 try:
                     records.append(json.loads(line))
                 except json.JSONDecodeError:
-                    continue  # skip any malformed line rather than crash the page
+                    continue
 
         if not records:
-            st.info("Log file exists but is empty — make a few predictions first.")
+            st.info("ℹ️ Log file exists but is empty — make a few local predictions first.")
         else:
             df = pd.DataFrame(records)
             df["timestamp"] = pd.to_datetime(df["timestamp"])
 
-            total = len(df)
-            avg_confidence = df["confidence"].mean()
-            uncertain_count = (~df["is_confident"]).sum()
-            uncertain_rate = uncertain_count / total * 100
+            total_records = len(df)
+            if total_records < 5:
+                st.caption(f"ℹ️ **Telemetry Note**: Only {total_records} predictions logged. Analytics will become more robust as request volume grows.")
 
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Total predictions logged", total)
-            col2.metric("Average confidence", f"{avg_confidence * 100:.1f}%")
-            col3.metric("Uncertain rate", f"{uncertain_rate:.1f}%")
+            # Filter Controls inside bordered container
+            with st.container(border=True):
+                st.markdown("#### 🔍 Telemetry Filters")
+                f_col1, f_col2 = st.columns(2)
+                
+                with f_col1:
+                    all_categories = ["All Categories"] + sorted(list(df["predicted_category"].unique()))
+                    selected_category = st.selectbox("Predicted Category Filter", all_categories)
+                
+                with f_col2:
+                    selected_status = st.selectbox("Prediction Status Filter", ["All Statuses", "Confident Only", "Uncertain Only"])
 
-            st.divider()
+            # Apply Filters
+            filtered_df = df.copy()
+            if selected_category != "All Categories":
+                filtered_df = filtered_df[filtered_df["predicted_category"] == selected_category]
+            
+            if selected_status == "Confident Only":
+                filtered_df = filtered_df[filtered_df["is_confident"] == True]
+            elif selected_status == "Uncertain Only":
+                filtered_df = filtered_df[filtered_df["is_confident"] == False]
 
-            st.subheader("Predicted category breakdown")
-            category_counts = Counter(df["predicted_category"])
-            st.bar_chart(pd.Series(category_counts))
+            if filtered_df.empty:
+                st.warning(
+                    f"⚠️ No prediction records match the active filters "
+                    f"(`Category: {selected_category}`, `Status: {selected_status}`). "
+                    f"Reset filters above to view logs."
+                )
+            else:
+                total_filtered = len(filtered_df)
+                avg_confidence = filtered_df["confidence"].mean()
+                uncertain_count = (~filtered_df["is_confident"]).sum()
+                uncertain_rate = (uncertain_count / total_filtered) * 100
 
-            st.subheader("Confidence over time")
-            st.line_chart(df.set_index("timestamp")["confidence"])
+                # Metric Cards inside individual bordered containers
+                m_col1, m_col2, m_col3, m_col4 = st.columns(4)
+                with m_col1:
+                    with st.container(border=True):
+                        st.metric("Total Logs", f"{total_filtered} / {total_records}")
+                with m_col2:
+                    with st.container(border=True):
+                        st.metric("Avg Confidence", f"{avg_confidence * 100:.1f}%")
+                with m_col3:
+                    with st.container(border=True):
+                        st.metric("Uncertain Rate", f"{uncertain_rate:.1f}%")
+                with m_col4:
+                    with st.container(border=True):
+                        st.metric("Uncertain Count", f"{uncertain_count}")
 
-            st.subheader("Recent predictions")
-            display_df = df[["timestamp", "input_text", "predicted_category", "confidence", "is_confident"]].copy()
-            display_df = display_df.sort_values("timestamp", ascending=False).head(20)
-            display_df["confidence"] = (display_df["confidence"] * 100).round(1).astype(str) + "%"
-            st.dataframe(display_df, use_container_width=True, hide_index=True)
+                st.divider()
+
+                # Breakdown Charts
+                chart_col1, chart_col2 = st.columns(2)
+                
+                with chart_col1:
+                    with st.container(border=True):
+                        st.subheader("Category Volume Distribution")
+                        cat_counts = filtered_df["predicted_category"].value_counts()
+                        cat_counts.index = [CATEGORY_ICONS.get(x, x) for x in cat_counts.index]
+                        st.bar_chart(cat_counts)
+
+                with chart_col2:
+                    with st.container(border=True):
+                        st.subheader("Avg Confidence by Category (%)")
+                        cat_avg_conf = (filtered_df.groupby("predicted_category")["confidence"].mean() * 100).round(1)
+                        cat_avg_conf.index = [CATEGORY_ICONS.get(x, x) for x in cat_avg_conf.index]
+                        st.bar_chart(cat_avg_conf)
+
+                with st.container(border=True):
+                    st.subheader("Confidence Telemetry Over Time (%)")
+                    time_df = filtered_df.set_index("timestamp")["confidence"] * 100
+                    st.line_chart(time_df)
+
+                # Recent Predictions Table + CSV Download
+                with st.container(border=True):
+                    tbl_header_col1, tbl_header_col2 = st.columns([3, 1])
+                    with tbl_header_col1:
+                        st.subheader("Recent Prediction Telemetry")
+                    with tbl_header_col2:
+                        csv_data = filtered_df.to_csv(index=False).encode('utf-8')
+                        st.download_button(
+                            label="📥 Download CSV",
+                            data=csv_data,
+                            file_name=f"predictions_telemetry_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+                            mime="text/csv",
+                            use_container_width=True,
+                        )
+
+                    display_df = filtered_df[["timestamp", "input_text", "predicted_category", "confidence", "is_confident"]].copy()
+                    display_df = display_df.sort_values("timestamp", ascending=False).head(25)
+                    
+                    display_df["Category"] = display_df["predicted_category"].apply(lambda c: CATEGORY_ICONS.get(c, c))
+                    display_df["Status"] = display_df["is_confident"].apply(lambda c: "🟢 Confident" if c else "⚠️ Uncertain")
+                    display_df["Confidence Score"] = (display_df["confidence"] * 100).round(1).astype(str) + "%"
+                    
+                    view_table = display_df[["timestamp", "input_text", "Category", "Confidence Score", "Status"]].rename(
+                        columns={
+                            "timestamp": "Timestamp",
+                            "input_text": "Product Description",
+                        }
+                    )
+                    
+                    st.dataframe(view_table, use_container_width=True, hide_index=True)
 
             st.divider()
             st.caption(
-                "In a real production setup, this data would typically flow "
-                "into a proper logging/monitoring backend (e.g. a hosted "
-                "log service or a metrics dashboard) rather than a local "
-                "file, so it stays available regardless of which machine "
-                "made the request."
+                "In production environments, prediction telemetry streams directly to centralized logging backends "
+                "(e.g. OpenTelemetry / Datadog / CloudWatch) to track data drift and confidence trends continuously."
             )
